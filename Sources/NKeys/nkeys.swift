@@ -12,8 +12,8 @@
 // limitations under the License.
 
 import Base32
+import Crypto
 import Foundation
-import Sodium
 
 struct Constants {
     static let encodedSeedLength: Int = 58
@@ -133,19 +133,15 @@ public enum NkeysErrors: Error {
 /// KeyPair represents ED25519 Key Pair. It can contain either the pair, or just the public key which can be used when user needs just to verify a signature.
 public struct KeyPair {
     let keyPairType: KeyPairType
-    let publicKey: Sign.PublicKey
-    private let keyPair: Sign.KeyPair?
-    private let sodium: Sodium
+    let publicKey: [UInt8]
+    private let privateKey: Curve25519.Signing.PrivateKey?
 
     /// Initializer that creates [KeyPair] from random bytes.
     public init(keyPairType: KeyPairType) throws {
-        self.sodium = Sodium()
-        guard let keyPair = self.sodium.sign.keyPair() else {
-            throw NkeysErrors.randomBytesError("Can't generate random bytes")
-        }
-        self.keyPair = keyPair
+        let privateKey = Curve25519.Signing.PrivateKey()
+        self.privateKey = privateKey
         self.keyPairType = keyPairType
-        self.publicKey = keyPair.publicKey
+        self.publicKey = Array(privateKey.publicKey.rawRepresentation)
     }
 
     /// Initlializer that creates [KeyPair] from provided seed.
@@ -166,14 +162,16 @@ public struct KeyPair {
         let kpType = try KeyPairType(fromPrefixByte: b2)
         let seed = raw[2...]  // Extract the seed part from the raw bytes.
         let bytes: [UInt8] = Array(seed)
-        let sodium = Sodium()
-        self.sodium = sodium
-        guard let kp = sodium.sign.keyPair(seed: bytes) else {
-            throw NkeysErrors.failedKeyPairGeneration("Failed to generate key pair from seed")
+        let privateKey: Curve25519.Signing.PrivateKey
+        do {
+            privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(bytes))
+        } catch {
+            throw NkeysErrors.failedKeyPairGeneration(
+                "Failed to generate key pair from seed: \(error)")
         }
         self.keyPairType = kpType
-        self.keyPair = kp
-        self.publicKey = kp.publicKey
+        self.privateKey = privateKey
+        self.publicKey = Array(privateKey.publicKey.rawRepresentation)
     }
 
     /// Attempts to create a KeyPair containing only public key that can be used to verify signatures.
@@ -185,26 +183,22 @@ public struct KeyPair {
             throw NkeysErrors.invalidPrefix("Not a valid public key prefix \(prefix)")
         }
         raw.remove(at: 0)
-        self.sodium = Sodium()
         let rawBytes: [UInt8] = Array(raw)
         self.publicKey = rawBytes
         self.keyPairType = try KeyPairType.init(fromPrefixByte: prefix)
-        self.keyPair = nil
+        self.privateKey = nil
     }
 
     /// Attempts to sign the given input with the key pair's seed.
     public func sign(input: Data) throws -> Data {
-        guard let keyPar = self.keyPair else {
+        guard let privateKey = self.privateKey else {
             throw NkeysErrors.missingPrivateKey("Can't sign PublicKey only KeyPair")
         }
-        let inputBytes: [UInt8] = Array(input)
-        guard
-            let signature = self.sodium.sign.signature(
-                message: inputBytes, secretKey: keyPar.secretKey)
-        else {
-            throw NkeysErrors.signingFailed("failed to sign the message")
+        do {
+            return try privateKey.signature(for: input)
+        } catch {
+            throw NkeysErrors.signingFailed("failed to sign the message: \(error)")
         }
-        return Data(signature)
     }
 
     /// Verifies signature for provided input.
@@ -214,9 +208,13 @@ public struct KeyPair {
                 "Signature size should be \(Constants.ed25519SignatureByteSize) but is \(sig.count)"
             )
         }
-        if self.sodium.sign.verify(
-            message: [UInt8](input), publicKey: self.publicKey, signature: [UInt8](sig))
-        {
+        let pubKey: Curve25519.Signing.PublicKey
+        do {
+            pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: Data(self.publicKey))
+        } catch {
+            throw NkeysErrors.verificationFailed("invalid public key: \(error)")
+        }
+        if pubKey.isValidSignature(sig, for: input) {
             return
         } else {
             throw NkeysErrors.verificationFailed("signature is not valid for given input")
@@ -235,7 +233,7 @@ public struct KeyPair {
     /// Returns encoded seed.
     public var seed: String {
         get throws {
-            guard let seed = self.keyPair?.secretKey else {
+            guard let privateKey = self.privateKey else {
                 throw NkeysErrors.invalidKeyPair(
                     "Can't return seed from KeyPair with Public Key only")
             }
@@ -247,7 +245,7 @@ public struct KeyPair {
 
             raw.append(b1)
             raw.append(b2)
-            raw.append(contentsOf: seed[0..<32])
+            raw.append(privateKey.rawRepresentation)
             pushCRC(data: &raw)
 
             return raw.base32EncodedStringNoPadding
